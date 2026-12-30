@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 # ── 常用中文音色（名称 → 简介）───────────────────────────────────────
@@ -63,8 +64,14 @@ def _die(msg: str, code: int = 1) -> "NoReturn":  # type: ignore[valid-type]
 
 def _edge_tts_bin() -> str:
     """定位 edge-tts 命令；找不到给清晰安装提示。"""
-    for cand in ("edge-tts", "/root/miniconda3/bin/edge-tts"):
-        p = shutil.which(cand) or (cand if Path(cand).is_file() else None)
+    # 优先用当前 Python 所在环境的脚本目录：pip 装进项目 .venv 时，调用方
+    # （Easel/OpenClaw/子进程）的 PATH 未必包含 .venv/Scripts，不能只靠 which。
+    local_candidates = [
+        Path(sys.executable).with_name("edge-tts.exe" if os.name == "nt" else "edge-tts"),
+        Path(sys.executable).parent / "edge-tts",
+    ]
+    for cand in (*local_candidates, "edge-tts", "/root/miniconda3/bin/edge-tts"):
+        p = shutil.which(str(cand)) or (str(cand) if Path(cand).is_file() else None)
         if p:
             return p
     _die(
@@ -153,10 +160,34 @@ def _run_edge_tts(
         cmd += ["--proxy", proxy]
 
     print("  $ " + " ".join(cmd), file=sys.stderr)
+    # edge-tts 走微软在线服务，偶发 ConnectionClosedBeforeAudio(1006) 等瞬态断连，
+    # 稍等重试即可恢复（长文本整段合成时较常见）。
+    last_err = ""
+    attempts = 3
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-    except subprocess.TimeoutExpired:
-        _die("edge-tts 合成超时（>300s）。文本过长或网络不通，请重试或分段。", code=4)
+        for attempt in range(1, attempts + 1):
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            except subprocess.TimeoutExpired:
+                if attempt == attempts:
+                    _die("edge-tts 合成超时（>300s）。文本过长或网络不通，请重试或分段。", code=4)
+                last_err = "timeout"
+                time.sleep(2 * attempt)
+                continue
+            if (proc.returncode == 0 and media_out.is_file()
+                    and media_out.stat().st_size > 0):
+                break
+            last_err = (proc.stderr or proc.stdout or "").strip()
+            if attempt < attempts:
+                print(f"  ⚠️ edge-tts 第 {attempt} 次失败（退出码 {proc.returncode}），"
+                      f"稍后重试…", file=sys.stderr)
+                for partial in (media_out, subtitle):
+                    if partial and partial.is_file():
+                        try:
+                            partial.unlink()
+                        except OSError:
+                            pass
+                time.sleep(2 * attempt)
     finally:
         try:
             os.unlink(text_file)
@@ -164,17 +195,17 @@ def _run_edge_tts(
             pass
 
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
+        err = last_err
         hint = ""
         low = err.lower()
         if any(k in low for k in ("timed out", "connection", "getaddrinfo",
                                   "network", "ssl", "proxy", "resolve",
-                                  "cannot connect", "no route")):
+                                  "cannot connect", "no route", "1006", "closed")):
             hint = (
                 "\n提示：edge-tts 需访问微软在线服务，请确认已设置外网代理：\n"
                 "  export https_proxy=http://host:port http_proxy=http://host:port"
             )
-        _die(f"edge-tts 合成失败（退出码 {proc.returncode}）:\n{err}{hint}", code=4)
+        _die(f"edge-tts 合成失败（退出码 {proc.returncode}，已重试 {attempts} 次）:\n{err}{hint}", code=4)
 
     if not media_out.is_file() or media_out.stat().st_size == 0:
         _die(
@@ -295,6 +326,48 @@ def _run_closed(text: str, out: Path, fmt: str, subtitle: Path | None, voice: st
             _transcode(target_mp3, out, fmt)
 
 
+# ── 本地 VoiceStudio（OmniVoice，无 Key）────────────────────────────
+def _voicestudio_voice(voice: str | None) -> str | None:
+    """VoiceStudio 音色 profile id/name：显式 --voice（非 edge 默认值）> env。"""
+    if voice and voice != DEFAULT_VOICE:
+        return voice
+    vid = (os.environ.get("VOICE_VOICE_ID") or os.environ.get("VOICESTUDIO_VOICE") or "").strip()
+    return vid or None
+
+
+def _run_voicestudio(
+    text: str, out: Path, fmt: str, subtitle: Path | None, voice: str | None,
+    num_step: int | None = None, no_split: bool = False,
+    chunk_duration: float | None = None, chunk_threshold: float | None = None,
+) -> None:
+    """本地 VoiceStudio 逐句合成（voicestudio_tts.py，REST /v1/audio/speech）。失败抛 ClosedTTSError。"""
+    vid = _voicestudio_voice(voice)
+    if not vid:
+        raise ClosedTTSError(
+            "未配置 VoiceStudio 音色：传 --voice <profile_id>，或在 .env 设 VOICE_VOICE_ID=<profile_id>"
+        )
+    script = Path(__file__).resolve().parent / "voicestudio_tts.py"
+    with tempfile.TemporaryDirectory() as d:
+        target = Path(d) / f"voicestudio.{fmt}"
+        cmd = [sys.executable, str(script), "speak", "--text", text, "-o", str(target),
+               "--voice", vid, "--format", fmt]
+        if num_step is not None:
+            cmd += ["--num-step", str(num_step)]
+        if no_split:
+            cmd.append("--no-split")
+        if chunk_duration is not None:
+            cmd += ["--chunk-duration", str(chunk_duration)]
+        if chunk_threshold is not None:
+            cmd += ["--chunk-threshold", str(chunk_threshold)]
+        if subtitle:
+            cmd += ["--subtitle", str(subtitle)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
+            raise ClosedTTSError((r.stderr or r.stdout or "VoiceStudio 无输出").strip()[-400:])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(target, out)
+
+
 # ── 子命令 ──────────────────────────────────────────────────────────
 def cmd_speak(args) -> int:
     text = _read_text(args)
@@ -311,9 +384,32 @@ def cmd_speak(args) -> int:
     if subtitle:
         subtitle.parent.mkdir(parents=True, exist_ok=True)
 
-    # 闭源优先：配了 VOICE_PROVIDER(或 --engine closed) → 走闭源云 TTS(好嗓子)，edge 仅兜底。
+    # 本地 VoiceStudio（无 Key，OpenAI 兼容 REST）：显式 --engine voicestudio 或 .env VOICE_PROVIDER=voicestudio。
     engine = getattr(args, "engine", "auto")
-    use_closed = engine == "closed" or (engine == "auto" and _closed_provider())
+    provider = _closed_provider()
+    use_voicestudio = engine == "voicestudio" or (engine == "auto" and provider == "voicestudio")
+    if use_voicestudio:
+        try:
+            _run_voicestudio(
+                text, out, fmt, subtitle, args.voice,
+                num_step=getattr(args, "num_step", None),
+                no_split=getattr(args, "no_split", False),
+                chunk_duration=getattr(args, "chunk_duration", None),
+                chunk_threshold=getattr(args, "chunk_threshold", None),
+            )
+            dur = _probe_duration(out)
+            dur_str = f"{dur:.1f}s" if dur >= 0 else "时长未知(无 ffprobe)"
+            print(f"✅ {out}  ({out.stat().st_size/1024:.0f} KB, {dur_str}, 本地 VoiceStudio 音色 {_voicestudio_voice(args.voice)})")
+            if subtitle:
+                print(f"✅ 字幕 {subtitle}")
+            return 0
+        except ClosedTTSError as e:
+            if engine == "voicestudio":
+                _die(f"本地 VoiceStudio 配音失败：{e}\n（确认 VoiceStudio 已启动、模型已就绪、音色 profile 存在；或用 --engine edge）", code=4)
+            print(f"⚠️ 本地 VoiceStudio 配音失败（{e}）→ 回退 edge-tts。", file=sys.stderr)
+
+    # 闭源优先：配了 VOICE_PROVIDER(或 --engine closed) → 走闭源云 TTS(好嗓子)，edge 仅兜底。
+    use_closed = engine == "closed" or (engine == "auto" and provider and provider != "voicestudio")
     if use_closed:
         try:
             _run_closed(text, out, fmt, subtitle, args.voice)
@@ -433,12 +529,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", required=True,
                    help="输出音频路径（扩展名决定格式，默认 mp3）")
     p.add_argument("-v", "--voice", default=DEFAULT_VOICE,
-                   help=f"音色（edge 传音色名；闭源传 voice-id 如 FunAudioLLM/CosyVoice2-0.5B:alex）")
-    p.add_argument("--engine", choices=["auto", "closed", "edge"], default="auto",
-                   help="配音引擎：auto=配了 VOICE_PROVIDER 走闭源(好嗓子)否则 edge；closed=强制闭源；edge=强制 edge(AI 味)")
+                   help=f"音色（edge 传音色名；闭源传 voice-id 如 FunAudioLLM/CosyVoice2-0.5B:alex；"
+                        f"本地 VoiceStudio 传音色 profile id/名字，或设 VOICE_VOICE_ID）")
+    p.add_argument("--engine", choices=["auto", "closed", "voicestudio", "edge"], default="auto",
+                   help="配音引擎：auto=配了 VOICE_PROVIDER 走对应引擎(本地 VoiceStudio/闭源)否则 edge；"
+                        "voicestudio=本地 VoiceStudio；closed=强制闭源；edge=强制 edge(AI 味)")
     p.add_argument("--rate", help="语速，如 +10%% / -20%%")
     p.add_argument("--volume", help="音量，如 +20%% / -10%%")
     p.add_argument("--pitch", help="音调，如 +2Hz / -5Hz")
+    p.add_argument("--num-step", type=int, default=None,
+                   help="VoiceStudio GGUF 解码步数（1–64，默认 32；越少越快、音质略降）")
+    p.add_argument("--no-split", action="store_true",
+                   help="VoiceStudio 整段单次请求，不按标点切句（长文案更快；字幕只有一条）")
+    p.add_argument("--chunk-duration", type=float, default=None,
+                   help="VoiceStudio GGUF 长文本内部切块时长（秒）")
+    p.add_argument("--chunk-threshold", type=float, default=None,
+                   help="VoiceStudio GGUF 长文本切块阈值（秒）")
     p.add_argument("--subtitle", help="同时输出 SRT 字幕到此路径")
     p.add_argument("--format", choices=["auto", "mp3", "wav", "m4a"],
                    default="auto",

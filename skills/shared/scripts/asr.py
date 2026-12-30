@@ -269,12 +269,33 @@ def _transcribe_audio(audio: Path, a) -> tuple[list[tuple[float, float, str]], d
         _die("未安装 faster-whisper。请运行：pip install faster-whisper", 3)
 
     _ensure_proxy()
-    # 模型解析：若传的是裸名（base/small…）且本地缓存目录已存在，优先用本地，
+
+    def _local_model_dir(name: str) -> Path | None:
+        # 两个约定位置：install_tool.py 装的 ~/models/whisper-<name>，
+        # 以及 asr.py 旧缓存 ~/.cache/easel-models/faster-whisper-<name>。
+        for d in (Path.home() / "models" / f"whisper-{name}",
+                  Path.home() / ".cache" / "easel-models" / f"faster-whisper-{name}"):
+            if (d / "model.bin").is_file():
+                return d
+        return None
+
+    # 模型解析：若传的是裸名（base/small…）且本地已有权重，优先用本地，
     # 规避某些代理下 huggingface_hub 自动下载失败的问题；否则交给 faster-whisper 自动下载。
-    model_ref = a.model
-    if "/" not in a.model and not Path(a.model).exists():
-        local = Path.home() / ".cache" / "easel-models" / f"faster-whisper-{a.model}"
-        if (local / "model.bin").is_file():
+    # 未显式指定时优先用「环境安装」装好的 large-v3，其次才退 base。
+    model_name = (a.model or "").strip()
+    model_ref = model_name
+    if not model_name:
+        for preferred in ("large-v3", "base"):
+            local = _local_model_dir(preferred)
+            if local:
+                model_name, model_ref = preferred, str(local)
+                print(f"[asr] 使用本地模型 {local}", file=sys.stderr)
+                break
+        if not model_ref:
+            model_name = model_ref = "base"
+    elif "/" not in model_name and "\\" not in model_name and not Path(model_name).exists():
+        local = _local_model_dir(model_name)
+        if local:
             model_ref = str(local)
             print(f"[asr] 使用本地缓存模型 {local}", file=sys.stderr)
     print(f"[asr] 加载模型 {model_ref}（device={a.device} compute={a.compute_type}）"
@@ -283,7 +304,8 @@ def _transcribe_audio(audio: Path, a) -> tuple[list[tuple[float, float, str]], d
         model = WhisperModel(model_ref, device=a.device, compute_type=a.compute_type)
     except Exception as e:  # noqa: BLE001
         _die(f"加载模型失败（可能是模型下载失败/网络/代理问题）: {e}"
-             f"\n提示：可手动下载模型到 ~/.cache/easel-models/faster-whisper-{a.model}/"
+             f"\n提示：可手动下载模型到 ~/models/whisper-{model_name}/ 或 "
+             f"~/.cache/easel-models/faster-whisper-{model_name}/"
              f"（config.json/model.bin/tokenizer.json/vocabulary.txt）", 4)
 
     language = None if a.language in (None, "", "auto") else a.language
@@ -307,7 +329,7 @@ def _transcribe_audio(audio: Path, a) -> tuple[list[tuple[float, float, str]], d
 
     meta = {
         "source": str(audio),
-        "model": a.model,
+        "model": model_name,
         "language": detected,
         "duration_sec": round(duration, 3) if duration else None,
         "num_segments": len(cues),
@@ -437,8 +459,9 @@ def _add_transcribe_args(p) -> None:
                    help="输出路径（默认 outputs/<输入文件名>/<输入文件名>.<format>）")
     p.add_argument("--format", choices=["srt", "ass", "txt", "json"],
                    default="srt", help="输出格式（默认 srt）")
-    p.add_argument("--model", default="base",
-                   help=f"模型 {'/'.join(_MODELS)}（默认 base）")
+    p.add_argument("--model", default=None,
+                   help=f"模型 {'/'.join(_MODELS)}，或本地模型目录路径"
+                        "（缺省：优先用已安装的本地 large-v3，否则 base）")
     p.add_argument("--language", default="auto",
                    help="语言码如 zh/en，默认 auto 自动检测")
     p.add_argument("--device", default="cpu", help="cpu / cuda（默认 cpu）")

@@ -81,7 +81,8 @@ export default function SettingsPanel({ onClose, banner = '' }: Props) {
     setEnvLoading(true);
     setEnvError('');
     try {
-      const d = await fetchWithRetry(() => fetchEnvTools(force));
+      // 体检全量跑一遍较慢（浏览器探测可达数十秒），给足单次超时，避免 18s 超时后误判失败。
+      const d = await fetchWithRetry(() => fetchEnvTools(force), 2, 60000);
       setTools(d.tools || []);
       setPython(d.python || '');
     } catch (e) {
@@ -92,8 +93,10 @@ export default function SettingsPanel({ onClose, banner = '' }: Props) {
   }, []);
 
   useEffect(() => {
-    if (sec === 'env') void refreshEnv();
-  }, [sec, refreshEnv]);
+    // 打开设置就体检一次：模型配置里的「local-whisper 本机兜底」也依赖 tools 状态，
+    // 只在环境安装页取数会让语音转写页一直停在「检测中…」。
+    void refreshEnv();
+  }, [refreshEnv]);
 
   // ── 更多设置：网络代理（EASEL_PROXY，落 .env，保存即生效） ──────────────
   const [proxyCfg, setProxyCfg] = useState<ProxySettings | null>(null);

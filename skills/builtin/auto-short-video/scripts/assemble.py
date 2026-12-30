@@ -554,7 +554,9 @@ def cmd_assemble(args) -> int:
                             font=getattr(args, "sub_font", None) or DEFAULT_SUB_FONT,
                             font_size=getattr(args, "sub_size", None),
                             margin_v=getattr(args, "sub_margin_v", None))
-            escaped = str(ass_path).replace("'", "\\'").replace(":", "\\:")
+            # Windows 下 ffmpeg 滤镜参数会把反斜杠当转义符吞掉（C:\Users→C:Users），
+            # 统一转成 POSIX 斜杠，并只转义盘符冒号与单引号。
+            escaped = Path(ass_path).as_posix().replace("'", "\\'").replace(":", "\\:")
             _run(["ffmpeg", "-y", "-i", str(stage),
                   "-vf", f"subtitles='{escaped}'",
                   "-c:a", "copy", str(delivery)])

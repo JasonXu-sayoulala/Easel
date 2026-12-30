@@ -1813,6 +1813,11 @@ def _model_channels(runtime: str | None = None) -> dict:
         """
         if not primary or not model:
             return False
+        # 主模型属于别的 provider 时，这一行一定不是主（例如 CLAUDE_MODEL 写成
+        # openai/gpt-6.1-sol 给 openai 路由用，不能让 anthropic 行误判成主并被
+        # Web 保存时回传成 anthropic/openai/...）。
+        if not primary.startswith(f"{pkey}/"):
+            return False
         return primary == model or primary == f"{pkey}/{model}"
 
     ab = (env.get("ANTHROPIC_BASE_URL") or "").strip()
@@ -1899,6 +1904,12 @@ def _model_channels(runtime: str | None = None) -> dict:
                 _k2 = _edit_keys[1] if len(_edit_keys) > 1 else None
                 _ok = all(_is_set(env.get(k["env"])) or any(_is_set(env.get(a)) for a in k.get("aliases", []))
                           for k in _req)
+                # 本通道显式填了 key 才算「独立已配」；只有别名（如聊天通道的 OPENAI_*）
+                # 命中时，未选为默认的 provider 不能仅凭共享别名显示已配置——否则聊天
+                # 走了一个只支持文本/生图的中转，视频和云端配音也会被误标为可用。
+                _explicit_ok = all(_is_set(env.get(k["env"])) for k in _req)
+                _selected = _gid == "image" or _chosen == _p["id"]
+                _usable = _ok and (_explicit_ok or _selected)
                 _masked = ""
                 if _k1:
                     _raw = env.get(_k1["env"], "")
@@ -1912,8 +1923,8 @@ def _model_channels(runtime: str | None = None) -> dict:
                     "slot": _p["id"], "order": 0, "name": _p["name"], "sub": _gid,
                     "type": _p["id"], "model": (env.get(_mk["env"]) or "").strip() if _mk else "",
                     "baseUrl": (env.get(_bk["env"]) or "").strip() if _bk else "",
-                    "keyMasked": _masked, "role": "主" if (_gid == "image" or _chosen == _p["id"]) else "备",
-                    "result": "已配置" if _ok else "未配置",
+                    "keyMasked": _masked, "role": "主" if _selected else "备",
+                    "result": "已配置" if _usable else "未配置",
                     "key2Label": _k2["label"] if _k2 else "",
                     "key2Masked": _mask_key(env.get(_k2["env"], "")) if _k2 and _k2["secret"] else "",
                     "modelEditable": _mk is not None,

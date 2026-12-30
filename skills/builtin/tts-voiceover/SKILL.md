@@ -14,6 +14,18 @@ layer: produce
 `--engine closed/edge` 可强制；闭源音色用 `--voice` 传 voice-id（如 `FunAudioLLM/CosyVoice2-0.5B:alex`），
 旁白默认 alex，可用 `VOICE_NARRATOR_VOICE_ID` 覆盖。合成后语音可交 `audio_ops.py`/`video_ops.py` 混音或加到视频。
 
+**本地 VoiceStudio（无 Key，可选）**：本机已装 VoiceStudio 0.6.3（默认 `http://127.0.0.1:3900`，
+GGUF Q8_0 + Intel Iris Xe Vulkan；先启动 `D:\projects\VoiceStudio\VoiceStudio.exe` 并等 `/health` ok）。
+克隆好音色 profile 后可走 `--engine voicestudio --voice <profile_id>`（或 `.env` 设
+`VOICE_PROVIDER=voicestudio` + `VOICE_VOICE_ID=<profile_id>`，`VOICESTUDIO_URL` 可覆盖地址）。
+底层是 `skills/shared/scripts/voicestudio_tts.py speak`（REST `/v1/audio/speech` + 拼接 + SRT +
+耗时报告）。本机无 NVIDIA GPU，**慢**：短句 16 步约 50–90s；36s 整段单次请求约 294s（RTF≈8x）；
+默认 32 步更慢。可用 `--num-step 16`（或 `.env` `VOICESTUDIO_NUM_STEP=16`）提速、音质略降；
+长文案可加 `--no-split` 整段单次请求（字幕只一条，需另行对齐），否则逐句合成更慢。
+不要强制 `OMNIVOICE_GGUF_BACKEND=cpu`。克隆/管理音色见
+`voicestudio voices clone --name ... --language zh --audio <样本> --ref-text "<样本文本>"`。
+权重 CC-BY-NC（非商用），代码 AGPL-3.0；只用本人或已授权声音样本。
+
 ## 输入
 
 | 字段 | 必填 | 说明 |

@@ -62,6 +62,14 @@ export default function App() {
   }, []);
   const [requestedPersona, setSelectedPersona] = useState('');
   const selectedPersona = availablePersona(requestedPersona, personasLoaded ? personas : null);
+  const [autoPersonaChecked, setAutoPersonaChecked] = useState(false);
+  // 本机只有一份正式画像时，首次加载自动把它设为当前会话画像，避免工作台默认停在“通用模式”。
+  // 只自动选一次：用户随后仍可在画像页切到“通用模式”或其他画像，不会被反复拉回。
+  useEffect(() => {
+    if (autoPersonaChecked || !personasLoaded) return;
+    setAutoPersonaChecked(true);
+    if (!selectedPersona && personas.length === 1) setSelectedPersona(personas[0].name);
+  }, [autoPersonaChecked, personasLoaded, personas, selectedPersona]);
   const [sessions, setSessions] = useState<ChatSession[]>(() => loadSessions());
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [gatewayStatus, setGatewayStatus] = useState('connecting');
